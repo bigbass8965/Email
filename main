@@ -1,0 +1,368 @@
+tgimport re
+import os
+import requests
+from pathlib import Path
+from typing import Dict, List, Set
+
+from email import policy
+from email.parser import BytesParser
+
+from docx import Document
+from pypdf import PdfReader
+
+# ---------------------------
+# Configuration
+# ---------------------------
+SCAN_FOLDER = Path.home() / "Downloads" / "Mail Review"
+SAFE_BROWSING_API_KEY = os.getenv("GOOGLE_SAFE_BROWSING_API_KEY", "")
+
+URL_REGEX = re.compile(r'https?://[^\s<>"\'()]+', re.IGNORECASE)
+SUPPORTED_EXTENSIONS = {".txt", ".md", ".html", ".htm", ".eml", ".docx", ".pdf"}
+
+THREAT_TYPES = [
+    "MALWARE",
+    "SOCIAL_ENGINEERING",
+    "UNWANTED_SOFTWARE",
+    "POTENTIALLY_HARMFUL_APPLICATION",
+]
+
+PLATFORM_TYPES = ["ANY_PLATFORM"]
+THREAT_ENTRY_TYPES = ["URL"]
+
+
+# ---------------------------
+# URL Helpers
+# ---------------------------
+def normalize_url(url: str) -> str:
+    return url.rstrip(".,);]}>\"'")
+
+
+def extract_urls_from_text(text: str) -> List[str]:
+    urls = [normalize_url(u) for u in URL_REGEX.findall(text or "")]
+    return list(dict.fromkeys(urls))
+
+
+def read_text_file(path: Path) -> str:
+    return path.read_text(encoding="utf-8", errors="ignore")
+
+
+# ---------------------------
+# EML Parsing
+# ---------------------------
+def extract_urls_from_eml(path: Path) -> List[str]:
+    urls = []
+
+    with path.open("rb") as f:
+        msg = BytesParser(policy=policy.default).parse(f)
+
+    for header in ("Subject", "From", "To", "Cc", "Reply-To"):
+        value = msg.get(header)
+        if value:
+            urls.extend(extract_urls_from_text(str(value)))
+
+    if msg.is_multipart():
+        for part in msg.walk():
+            content_type = part.get_content_type()
+            disposition = (part.get("Content-Disposition") or "").lower()
+
+            if "attachment" in disposition:
+                continue
+
+            if content_type in ("text/plain", "text/html"):
+                try:
+                    payload = part.get_content()
+                    if isinstance(payload, str):
+                        urls.extend(extract_urls_from_text(payload))
+                except Exception:
+                    pass
+    else:
+        try:
+            payload = msg.get_content()
+            if isinstance(payload, str):
+                urls.extend(extract_urls_from_text(payload))
+        except Exception:
+            pass
+
+    return list(dict.fromkeys(urls))
+
+
+# ---------------------------
+# DOCX Parsing
+# ---------------------------
+def extract_urls_from_docx(path: Path) -> List[str]:
+    doc = Document(str(path))
+    found = []
+
+    for paragraph in doc.paragraphs:
+        found.extend(extract_urls_from_text(paragraph.text))
+
+        hyperlinks = getattr(paragraph, "hyperlinks", [])
+        for link in hyperlinks:
+            address = getattr(link, "address", None)
+            if address:
+                found.append(normalize_url(address))
+
+    for table in doc.tables:
+        for row in table.rows:
+            for cell in row.cells:
+                found.extend(extract_urls_from_text(cell.text))
+
+    return list(dict.fromkeys(found))
+
+
+# ---------------------------
+# PDF Parsing
+# ---------------------------
+def extract_urls_from_pdf(path: Path) -> List[str]:
+    reader = PdfReader(str(path))
+    found = []
+
+    for page in reader.pages:
+        try:
+            text = page.extract_text() or ""
+            found.extend(extract_urls_from_text(text))
+        except Exception:
+            pass
+
+        try:
+            if "/Annots" in page:
+                for annot_ref in page["/Annots"]:
+                    annot = annot_ref.get_object()
+                    if annot.get("/Subtype") == "/Link":
+                        action = annot.get("/A")
+                        if action and "/URI" in action:
+                            found.append(normalize_url(str(action["/URI"])))
+        except Exception:
+            pass
+
+    return list(dict.fromkeys(found))
+
+
+# ---------------------------
+# File Router
+# ---------------------------
+def extract_urls_from_file(path: Path) -> List[str]:
+    suffix = path.suffix.lower()
+
+    if suffix not in SUPPORTED_EXTENSIONS:
+        return []
+
+    if suffix in {".txt", ".md", ".html", ".htm"}:
+        return extract_urls_from_text(read_text_file(path))
+    elif suffix == ".eml":
+        return extract_urls_from_eml(path)
+    elif suffix == ".docx":
+        return extract_urls_from_docx(path)
+    elif suffix == ".pdf":
+        return extract_urls_from_pdf(path)
+
+    return []
+
+
+# ---------------------------
+# Folder Scan
+# ---------------------------
+def scan_mail_review() -> Dict[str, List[str]]:
+    results = {}
+
+    if not SCAN_FOLDER.exists():
+        print(f"❌ Folder not found: {SCAN_FOLDER}")
+        return results
+
+    for file_path in SCAN_FOLDER.rglob("*"):
+        if file_path.is_file() and file_path.suffix.lower() in SUPPORTED_EXTENSIONS:
+            try:
+                urls = extract_urls_from_file(file_path)
+                if urls:
+                    results[str(file_path)] = urls
+            except Exception as e:
+                results[str(file_path)] = [f"[ERROR] {e}"]
+
+    return results
+
+
+# ---------------------------
+# Google Safe Browsing
+# ---------------------------
+def safe_browsing_lookup(urls: List[str]) -> Dict[str, dict]:
+    endpoint = (
+        "https://safebrowsing.googleapis.com/v4/"
+        f"threatMatches:find?key={SAFE_BROWSING_API_KEY}"
+    )
+
+    body = {
+        "client": {
+            "clientId": "main-email-scanner",
+            "clientVersion": "1.0.0",
+        },
+        "threatInfo": {
+            "threatTypes": THREAT_TYPES,
+            "platformTypes": PLATFORM_TYPES,
+            "threatEntryTypes": THREAT_ENTRY_TYPES,
+            "threatEntries": [{"url": url} for url in urls],
+        },
+    }
+
+    response = requests.post(
+        endpoint,
+        json=body,
+        headers={"Content-Type": "application/json"},
+        timeout=30,
+    )
+    response.raise_for_status()
+
+    data = response.json()
+    matches = data.get("matches", [])
+
+    result_map: Dict[str, dict] = {}
+    for match in matches:
+        threat = match.get("threat", {})
+        matched_url = threat.get("url")
+        if matched_url:
+            result_map[matched_url] = match
+
+    return result_map
+
+
+def classify_safe_browsing_match(match: dict) -> str:
+    if not match:
+        return "clean"
+
+    threat_type = match.get("threatType", "")
+
+    if threat_type in {"MALWARE", "SOCIAL_ENGINEERING"}:
+        return "malicious"
+
+    if threat_type in {"UNWANTED_SOFTWARE", "POTENTIALLY_HARMFUL_APPLICATION"}:
+        return "suspicious"
+
+    return "suspicious"
+
+
+def verdict_emoji(verdict: str) -> str:
+    if verdict == "clean":
+        return "✅"
+    if verdict == "suspicious":
+        return "⚠️"
+    if verdict == "malicious":
+        return "❌"
+    return "❓"
+
+
+# ---------------------------
+# Cleaner Output
+# ---------------------------
+def print_results_clean(results: Dict[str, List[str]], checked_results: Dict[str, dict]) -> None:
+    print("\n=== Review Summary ===\n")
+
+    total_clean = 0
+    total_flagged = 0
+    total_unknown = 0
+
+    for file, urls in results.items():
+        file_clean = []
+        file_flagged = []
+        file_unknown = []
+        seen_in_file = set()
+
+        for url in urls:
+            if url.startswith("[ERROR]"):
+                file_unknown.append((url, "error"))
+                continue
+
+            if url in seen_in_file:
+                continue
+            seen_in_file.add(url)
+
+            match = checked_results.get(url, {})
+
+            if "error" in match:
+                file_unknown.append((url, match["error"]))
+                continue
+
+            verdict = classify_safe_browsing_match(match)
+
+            if verdict == "clean":
+                file_clean.append(url)
+            else:
+                threat_type = match.get("threatType", "UNKNOWN")
+                file_flagged.append((url, verdict, threat_type))
+
+        total_clean += len(file_clean)
+        total_flagged += len(file_flagged)
+        total_unknown += len(file_unknown)
+
+        print(file)
+        print("-" * len(file))
+
+        if file_flagged:
+            print("Flagged URLs:")
+            for url, verdict, threat_type in file_flagged:
+                icon = "❌" if verdict == "malicious" else "⚠️"
+                print(f"  {icon} {url} [{threat_type}]")
+        else:
+            print("Flagged URLs: none")
+
+        if file_unknown:
+            print("Unknown / Errors:")
+            for url, reason in file_unknown:
+                print(f"  ❓ {url} ({reason})")
+
+        print(f"Clean URLs hidden: {len(file_clean)}")
+        print()
+
+    print("=== Totals ===")
+    print(f"✅ Clean: {total_clean}")
+    print(f"⚠️/❌ Flagged: {total_flagged}")
+    print(f"❓ Unknown: {total_unknown}")
+
+
+# ---------------------------
+# Main
+# ---------------------------
+def main():
+    if not SAFE_BROWSING_API_KEY:
+        raise RuntimeError("GOOGLE_SAFE_BROWSING_API_KEY is not set.")
+
+    print(f"Scanning Mail Review folder: {SCAN_FOLDER}\n")
+
+    results = scan_mail_review()
+
+    if not results:
+        print("No URLs found.")
+        return
+
+    unique_urls: Set[str] = set()
+    for urls in results.values():
+        for url in urls:
+            if not url.startswith("[ERROR]"):
+                unique_urls.add(url)
+
+    print(f"Total unique URLs found: {len(unique_urls)}")
+
+    unique_url_list = sorted(unique_urls)
+    checked_results: Dict[str, dict] = {}
+
+    print("\n=== Google Safe Browsing Scan ===\n")
+
+    chunk_size = 500
+    for start in range(0, len(unique_url_list), chunk_size):
+        chunk = unique_url_list[start:start + chunk_size]
+        print(f"Checking URLs {start + 1} to {start + len(chunk)}...")
+        try:
+            matches = safe_browsing_lookup(chunk)
+            for url in chunk:
+                checked_results[url] = matches.get(url, {})
+        except requests.HTTPError as e:
+            for url in chunk:
+                checked_results[url] = {"error": str(e)}
+        except Exception as e:
+            for url in chunk:
+                checked_results[url] = {"error": str(e)}
+
+    print_results_clean(results, checked_results)
+    print("\nDone.")
+
+
+if __name__ == "__main__":
+    main()
